@@ -1,51 +1,57 @@
-from storage import DATA_PATH, REPORT_PATH, append_expense, export_report, load_expenses
+import argparse
+import math
+import sqlite3
+import sys
+from datetime import datetime
+
+from storage import REPORT_PATH, export_report
 from tracker import Expense, ExpenseTracker
 
 
-def print_table_header():
-    print(f"{'Date':<12} {'Category':<15} {'Description':<30} {'Amount':>10}")
-    print("-" * 70)
+def validate_date(value):
+    text = value.strip()
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        raise ValueError(
+            f"Invalid date '{text}'. Use YYYY-MM-DD (for example, 2026-12-30)."
+        )
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError as err:
+        raise ValueError(
+            f"Invalid date '{text}'. Use YYYY-MM-DD (for example, 2026-12-30)."
+        ) from err
+    return text
 
 
-def show_all_expenses(tracker):
-    print("\nAll Expenses:")
-    if not tracker.expenses:
-        print("No expenses found.")
-        return
-
-    print_table_header()
-    for item in tracker.expenses:
-        print(item)
-    print("-" * 70)
-    print(f"{'Total spent:':<59} ${tracker.total_spent():>9.2f}")
-
-
-def show_totals_by_category(tracker):
-    totals = tracker.totals_by_category()
-    print("\nTotals by Category:")
-    if not totals:
-        print("No expenses found.")
-        return
-
-    print(f"{'Category':<15} {'Total Amount':>12}")
-    print("-" * 28)
-    for category, total in totals.items():
-        print(f"{category:<15} ${total:>11.2f}")
-    print("-" * 28)
-    print(f"{'Total spent:':<15} ${tracker.total_spent():>11.2f}")
+def validate_month(value):
+    text = value.strip()
+    if len(text) != 7 or text[4] != "-":
+        raise ValueError(
+            f"Invalid month '{text}'. Use YYYY-MM (for example, 2026-12)."
+        )
+    try:
+        datetime.strptime(text, "%Y-%m")
+    except ValueError as err:
+        raise ValueError(
+            f"Invalid month '{text}'. Use YYYY-MM (for example, 2026-12)."
+        ) from err
+    return text
 
 
-def show_biggest_expense(tracker):
-    top = tracker.biggest_expense()
-    print("\nBiggest Expense")
-    if not top:
-        print("No expenses found.")
-        return
+def parse_amount(raw_value):
+    text = str(raw_value).strip()
+    try:
+        amount = float(text)
+    except ValueError as err:
+        raise ValueError(
+            f"Invalid amount '{text}'. Please enter a number (for example, 12.50)."
+        ) from err
 
-    print(f"Date        : {top.date}")
-    print(f"Category    : {top.category}")
-    print(f"Description : {top.description}")
-    print(f"Amount      : ${top.amount:.2f}")
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError(
+            f"Invalid amount '{text}'. Amount must be greater than 0."
+        )
+    return round(amount, 2)
 
 
 def prompt_non_empty(prompt_text):
@@ -56,44 +62,118 @@ def prompt_non_empty(prompt_text):
         print("This field cannot be blank. Please try again.")
 
 
+def prompt_date():
+    while True:
+        raw = input("Date (YYYY-MM-DD): ")
+        try:
+            return validate_date(raw)
+        except ValueError as err:
+            print(err)
+
+
 def prompt_amount():
     while True:
-        raw_amount = input("Amount: ").strip()
+        raw = input("Amount: ")
         try:
-            amount = float(raw_amount)
-        except ValueError:
-            print("Invalid amount. Please enter a number (for example, 12.50).")
-            continue
-
-        if amount <= 0:
-            print("Amount must be greater than 0.")
-            continue
-
-        return amount
+            return parse_amount(raw)
+        except ValueError as err:
+            print(err)
 
 
-def handle_add_expense(tracker):
-    print("\nAdd New Expense:")
-    date = prompt_non_empty("Date (YYYY-MM-DD): ")
-    category = prompt_non_empty("Category: ")
-    description = prompt_non_empty("Description: ")
-    amount = prompt_amount()
-
-    expense = Expense(date, category, description, amount)
-    tracker.add_expense(expense)
-    append_expense(expense, DATA_PATH)
-
-    print("\nExpense saved:")
-    print(expense)
+def print_table_header():
+    print(f"{'Date':<12} {'Category':<15} {'Description':<30} {'Amount':>10}")
+    print("-" * 70)
 
 
-def handle_search(tracker):
-    keyword = input("\nSearch keyword in description: ").strip()
-    if not keyword:
-        print("Please enter a keyword to search.")
+def handle_import(tracker, args):
+    stats = tracker.import_csv(args.file)
+    print(
+        f"Import complete: {stats['inserted']} added, "
+        f"{stats['duplicates']} duplicates skipped, "
+        f"{stats['invalid']} invalid rows skipped."
+    )
+
+
+def handle_summary(tracker, args):
+    month = validate_month(args.month) if args.month else None
+    totals = tracker.totals_by_category(month=month)
+    label = f" ({month})" if month else ""
+
+    print(f"\nTotals by Category{label}:")
+    if not totals:
+        print(f"No expenses found{label}.")
         return
 
-    matches = tracker.search(keyword)
+    print(f"{'Category':<15} {'Total Amount':>12}")
+    print("-" * 28)
+    for category, total in totals.items():
+        print(f"{category:<15} ${total:>11.2f}")
+    print("-" * 28)
+    grand_total = round(sum(totals.values()), 2)
+    print(f"{'Total spent:':<15} ${grand_total:>11.2f}")
+
+
+def handle_add(tracker, args):
+    if args.date is not None:
+        date = validate_date(args.date)
+    else:
+        date = prompt_date()
+
+    if args.category is not None:
+        category = args.category.strip()
+        if not category:
+            raise ValueError("Category cannot be blank.")
+    else:
+        category = prompt_non_empty("Category: ")
+
+    if args.description is not None:
+        description = args.description.strip()
+        if not description:
+            raise ValueError("Description cannot be blank.")
+    else:
+        description = prompt_non_empty("Description: ")
+
+    if args.amount is not None:
+        amount = parse_amount(args.amount)
+    else:
+        amount = prompt_amount()
+
+    expense = Expense(date, category, description, amount)
+    added = tracker.add_expense(expense)
+
+    if added:
+        print("\nExpense saved:")
+        print(expense)
+    else:
+        print("\nSkipped duplicate: this exact expense is already in the database.")
+
+
+def handle_list(tracker, args):
+    month = validate_month(args.month) if args.month else None
+    expenses = tracker.get_all(month=month)
+    label = f" ({month})" if month else ""
+
+    print(f"\nAll Expenses{label}:")
+    if not expenses:
+        print(f"No expenses found{label}.")
+        return
+
+    print_table_header()
+    for item in expenses:
+        print(item)
+    print("-" * 70)
+    grand_total = round(sum(item.amount for item in expenses), 2)
+    print(f"{'Total spent:':<59} ${grand_total:>9.2f}")
+
+
+def handle_search(tracker, args):
+    keyword = args.keyword.strip()
+    if not keyword:
+        raise ValueError("Search keyword cannot be blank.")
+
+    month = validate_month(args.month) if args.month else None
+    matches = tracker.search(keyword, month=month)
+
     if not matches:
         print(f"No expenses found matching '{keyword}'.")
         return
@@ -104,46 +184,97 @@ def handle_search(tracker):
         print(item)
 
 
-def handle_export_report(tracker):
-    totals = tracker.totals_by_category()
-    output_path = export_report(totals, REPORT_PATH)
-    print(f"\nReport exported to {output_path.name} ({len(totals)} categories).")
+def handle_export(tracker, args):
+    month = validate_month(args.month) if args.month else None
+    totals = tracker.totals_by_category(month=month)
+    output_path = export_report(totals, args.output)
+    print(f"Report exported to {output_path.name} ({len(totals)} categories).")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="PyAnalytics Expense Tracker (Week 3 - SQLite CLI)"
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    import_parser = subparsers.add_parser(
+        "import", help="Import expenses from a CSV file into SQLite"
+    )
+    import_parser.add_argument("file", help="Path to the CSV file")
+
+    summary_parser = subparsers.add_parser(
+        "summary", help="Show totals by category"
+    )
+    summary_parser.add_argument(
+        "--month", help="Filter by month in YYYY-MM format (e.g., 2026-12)"
+    )
+
+    add_parser = subparsers.add_parser(
+        "add", help="Add a new expense (prompts interactively if flags omitted)"
+    )
+    add_parser.add_argument("--date", help="Date in YYYY-MM-DD format")
+    add_parser.add_argument("--category", help="Expense category")
+    add_parser.add_argument("--description", help="Expense description")
+    add_parser.add_argument("--amount", help="Positive expense amount")
+
+    list_parser = subparsers.add_parser(
+        "list", help="Show all expenses stored in SQLite"
+    )
+    list_parser.add_argument(
+        "--month", help="Filter by month in YYYY-MM format"
+    )
+
+    search_parser = subparsers.add_parser(
+        "search", help="Search expenses by description keyword"
+    )
+    search_parser.add_argument("keyword", help="Keyword to search for")
+    search_parser.add_argument(
+        "--month", help="Filter by month in YYYY-MM format"
+    )
+
+    export_parser = subparsers.add_parser(
+        "export", help="Export category totals to JSON"
+    )
+    export_parser.add_argument(
+        "--output",
+        default=str(REPORT_PATH),
+        help="Output JSON file path (default: report.json)",
+    )
+    export_parser.add_argument(
+        "--month", help="Filter by month in YYYY-MM format"
+    )
+
+    return parser
 
 
 def main():
-    expenses, skipped = load_expenses(DATA_PATH)
-    tracker = ExpenseTracker(expenses)
-    print(f"Loaded {len(tracker.expenses)} expenses ({skipped} invalid rows skipped).")
+    parser = build_parser()
+    args = parser.parse_args()
 
-    while True:
-        print("\n=== PyAnalytics Expense Tracker (Week 2) ===")
-        print("1) Show all")
-        print("2) Totals by category")
-        print("3) Biggest expense")
-        print("4) Add expense")
-        print("5) Search expenses")
-        print("6) Export report (JSON)")
-        print("7) Quit")
+    if not args.command:
+        parser.print_help()
+        return 0
 
-        choice = input("Choose the option (1-7): ").strip()
-        if choice == "1":
-            show_all_expenses(tracker)
-        elif choice == "2":
-            show_totals_by_category(tracker)
-        elif choice == "3":
-            show_biggest_expense(tracker)
-        elif choice == "4":
-            handle_add_expense(tracker)
-        elif choice == "5":
-            handle_search(tracker)
-        elif choice == "6":
-            handle_export_report(tracker)
-        elif choice == "7":
-            print("Goodbye!")
-            break
-        else:
-            print("Invalid choice. Please choose a valid option (1-7).")
+    handlers = {
+        "import": handle_import,
+        "summary": handle_summary,
+        "add": handle_add,
+        "list": handle_list,
+        "search": handle_search,
+        "export": handle_export,
+    }
+
+    try:
+        tracker = ExpenseTracker()
+        handlers[args.command](tracker, args)
+        return 0
+    except (FileNotFoundError, ValueError, OSError, sqlite3.Error) as err:
+        print(f"Error: {err}")
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
